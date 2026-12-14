@@ -1,31 +1,29 @@
-flask
-flask-cors
+# Core ML / Embedding
+faiss-cpu
+sentence-transformers
+torch
+numpy
+
+# LLM API (AIPipe - OpenAI compatible)
+httpx
 python-dotenv
 
-# Google Gemini
-google-generativeai
-
-# Vector database
-faiss-cpu
-torch
-
-# PDF handling
+# Document processing
 PyMuPDF
 PyPDF2
 pdfminer.six
+python-docx
 
 # OCR
 pytesseract
+easyocr
 Pillow
+langdetect
 
-# LangChain
-langchain
-langchain-community
+# Web framework
+flask
+flask-cors
+werkzeug
 
 # Utilities
-numpy
-
-sentence_transformers
-python-docx
-langdetect
-easyocr
+requests

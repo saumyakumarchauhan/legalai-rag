@@ -2,6 +2,7 @@ from flask import Flask, request, jsonify, send_from_directory
 from flask_cors import CORS
 import os
 import json
+import re
 import tempfile
 import time
 from werkzeug.utils import secure_filename
@@ -12,6 +13,7 @@ import logging
 # Import your RAG pipeline functions
 from rag import (
     load_document,
+    load_document_with_info,
     chunk_text,
     load_index,
     embed_texts,
@@ -20,9 +22,60 @@ from rag import (
     ask_gemini_enhanced,
     run_document_verifier,
     run_brief_mode,
+    run_full_verification,
+    FULL_DOC_ANSWER_CHARS,
     SentenceTransformer,
     torch
 )
+
+
+def parse_history(data):
+    """Sanitise optional chat history sent by the frontend for follow-up questions."""
+    raw = data.get('history') if isinstance(data, dict) else None
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for turn in raw[-8:]:
+        if not isinstance(turn, dict):
+            continue
+        role = turn.get('role')
+        content = turn.get('content')
+        if role in ('user', 'assistant') and isinstance(content, str) and content.strip():
+            out.append({'role': role, 'content': content.strip()[:2000]})
+    return out
+
+
+def usable_results(results, min_chars=40):
+    """Drop retrieved index entries with no real text (some index rows are empty, e.g. '[]'),
+    which otherwise match short or vague queries with high similarity."""
+    out, seen = [], set()
+    for r in results or []:
+        text = str(r.get('text') or '').strip()
+        key = re.sub(r'[\W_]+', '', text.lower())
+        base_id = re.sub(r'/[A-Za-z]{2}$', '', str(r.get('id') or ''))  # same entry stored per language, e.g. Q_4_61/TA, /HI
+        if len(key) < min_chars or key[:300] in seen or (base_id and base_id in seen):
+            continue
+        seen.update({key[:300], base_id} - {''})
+        out.append(r)
+    return out
+
+
+def source_payload(external_results, document_results, full_document_used):
+    """Describe what the answer was grounded on, for the frontend's sources panel."""
+    return {
+        'document': {
+            'mode': 'full' if full_document_used else ('excerpts' if document_results else 'none'),
+            'excerpts': [
+                {'label': f'D{i}', 'score': round(float(r['score']), 4), 'text': r['text'].strip()[:400]}
+                for i, r in enumerate(document_results, 1)
+            ],
+        },
+        'precedents': [
+            {'label': f'P{i}', 'id': str(r.get('id')), 'score': round(float(r['score']), 4),
+             'text': r['text'].strip()[:400]}
+            for i, r in enumerate(external_results, 1)
+        ],
+    }
 
 # Initialize Flask app
 app = Flask(__name__, static_folder='.', static_url_path='')
@@ -132,7 +185,7 @@ def upload_document():
             start_time = time.time()
            
             logger.info("📄 Loading document...")
-            document_text = load_document(file_path)
+            document_text, extraction = load_document_with_info(file_path)
            
             logger.info("✂ Chunking document...")
             chunks = chunk_text(document_text)
@@ -150,7 +203,8 @@ def upload_document():
                 'chunks': chunks,
                 'filename': file.filename,
                 'file_path': file_path,
-                'upload_time': datetime.now().isoformat()
+                'upload_time': datetime.now().isoformat(),
+                'extraction_method': extraction.get('method', 'text'),
             }
            
             # Create response
@@ -163,7 +217,14 @@ def upload_document():
                 'chunk_count': len(chunks),
                 'processing_time': round(processing_time, 2)
             }
-           
+            readable = len(re.sub(r'\s+', '', document_text or ''))
+            if readable < 80:
+                response_data['warning'] = (
+                    f'Only {readable} readable characters could be extracted from this file. '
+                    'It is probably a scanned image or photo, and OCR could not read it clearly. '
+                    'Answers will be unreliable. Try a clearer scan or a text-based PDF.'
+                )
+
             return jsonify(response_data)
            
         except Exception as e:
@@ -195,19 +256,28 @@ def analyze_question():
         if not question:
             return jsonify({'error': 'Question cannot be empty'}), 400
        
+        history = parse_history(data)
+
         # Get document data from cache if file_id is provided
         document_results = []
+        full_document = None
+        filename = None
         if file_id:
             document_cache = getattr(app, 'document_cache', {})
             if file_id not in document_cache:
                 return jsonify({'error': 'Document not found. Please re-upload.'}), 404
-           
+
             doc_data = document_cache[file_id]
             chunks = doc_data['chunks']
-           
-            logger.info("📄 Searching document chunks...")
-            document_results = search_document_chunks(chunks, embedding_model, question, TOP_K_DOCUMENT)
-       
+            filename = doc_data.get('filename')
+
+            if len(doc_data['text'].strip()) <= FULL_DOC_ANSWER_CHARS:
+                # Short document: the model reads all of it, so nothing relevant is missed.
+                full_document = doc_data['text']
+            else:
+                logger.info("📄 Searching document chunks...")
+                document_results = search_document_chunks(chunks, embedding_model, question, 6)
+
         logger.info(f"🔎 Analyzing question: {question[:100]}...")
         start_time = time.time()
        
@@ -215,24 +285,26 @@ def analyze_question():
         external_results = []
         if external_available:
             logger.info("🔍 Searching external legal knowledge base...")
-            external_results = search_external_index(external_index, external_meta, embedding_model, question, TOP_K_EXTERNAL)
+            external_results = usable_results(search_external_index(external_index, external_meta, embedding_model, question, TOP_K_EXTERNAL * 3))[:TOP_K_EXTERNAL]
        
         # Generate response
         logger.info("🤖 Generating AI response...")
-        response = ask_gemini_enhanced(question, external_results, document_results)
-       
+        response = ask_gemini_enhanced(question, external_results, document_results,
+                                       full_document=full_document, history=history, filename=filename)
+
         analysis_time = time.time() - start_time
-       
+
         logger.info(f"✅ Analysis complete in {analysis_time:.2f}s")
-       
+
         return jsonify({
             'success': True,
             'response': response,
             'external_sources': len(external_results),
-            'document_sources': len(document_results),
+            'document_sources': len(document_results) or (1 if full_document else 0),
             'analysis_time': round(analysis_time, 2),
             'external_scores': [r['score'] for r in external_results],
-            'document_scores': [r['score'] for r in document_results]
+            'document_scores': [r['score'] for r in document_results],
+            'sources': source_payload(external_results, document_results, bool(full_document))
         })
        
     except Exception as e:
@@ -263,22 +335,23 @@ def general_chat():
         external_results = []
         if external_available:
             logger.info("🔍 Searching external legal knowledge base...")
-            external_results = search_external_index(external_index, external_meta, embedding_model, question, TOP_K_EXTERNAL)
+            external_results = usable_results(search_external_index(external_index, external_meta, embedding_model, question, TOP_K_EXTERNAL * 3))[:TOP_K_EXTERNAL]
        
         # Generate response
         logger.info("🤖 Generating AI response...")
-        response = ask_gemini_enhanced(question, external_results, [])
-       
+        response = ask_gemini_enhanced(question, external_results, [], history=parse_history(data))
+
         analysis_time = time.time() - start_time
-       
+
         logger.info(f"✅ Chat complete in {analysis_time:.2f}s")
-       
+
         return jsonify({
             'success': True,
             'response': response,
             'external_sources': len(external_results),
             'analysis_time': round(analysis_time, 2),
-            'external_scores': [r['score'] for r in external_results]
+            'external_scores': [r['score'] for r in external_results],
+            'sources': source_payload(external_results, [], False)
         })
        
     except Exception as e:
@@ -314,7 +387,8 @@ def brief_document():
         start_time = time.time()
        
         # Generate structured brief using your existing function
-        brief_result = run_brief_mode("Brief this legal document with key details", document_text)
+        brief_result = run_brief_mode("Brief this document for a lawyer, with all key details",
+                                      document_text, filename=doc_data['filename'])
        
         processing_time = time.time() - start_time
        
@@ -363,55 +437,28 @@ def verify_document():
         logger.info(f"🔍 Running document verification for: {doc_data['filename']}")
         start_time = time.time()
        
-        # Run document verification using your existing function
-        if external_available:
-            verification_results = run_document_verifier(document_text, external_index, external_meta, embedding_model)
-        else:
-            # Fallback to rule-based checking only
-            from rag import run_document_verifier_rules
-            rules, score = run_document_verifier_rules(document_text)
-            verification_results = {
-                'sufficiency_score': score,
-                'rule_checklist': rules,
-                'chunks': []
-            }
-       
+        # Type-aware AI review + rule cross-check + precedent search (precedents only if the index is loaded)
+        formatted_results = run_full_verification(
+            document_text,
+            external_index if external_available else None,
+            external_meta if external_available else None,
+            embedding_model if external_available else None,
+            filename=doc_data['filename'],
+            source_method=doc_data.get('extraction_method'),
+        )
+
         processing_time = time.time() - start_time
-       
-        logger.info(f"✅ Document verification complete in {processing_time:.2f}s")
-       
-        # Format the results for frontend consumption
-        formatted_results = {
-            'sufficiency_score': verification_results['sufficiency_score'],
-            'total_checks': len(verification_results['rule_checklist']),
-            'rule_checklist': verification_results['rule_checklist'],
-            'chunks_analyzed': len(verification_results['chunks']),
-            'similar_cases_found': sum(len(chunk.get('similar_cases', [])) for chunk in verification_results['chunks']),
-            'processing_time': round(processing_time, 2),
-            'document_info': {
-                'filename': doc_data['filename'],
-                'character_count': len(document_text),
-                'upload_time': doc_data['upload_time']
-            }
+
+        logger.info(f"✅ Document verification complete in {processing_time:.2f}s "
+                    f"({formatted_results['method']}, {formatted_results['assessment']})")
+
+        formatted_results['processing_time'] = round(processing_time, 2)
+        formatted_results['document_info'] = {
+            'filename': doc_data['filename'],
+            'character_count': len(document_text),
+            'upload_time': doc_data['upload_time']
         }
-       
-        # Add assessment level
-        score = verification_results['sufficiency_score']
-        total = len(verification_results['rule_checklist'])
-        
-        if score == total:
-            formatted_results['assessment'] = 'complete'
-            formatted_results['assessment_text'] = 'Document appears to be a complete legal document'
-        elif score >= total * 0.75:
-            formatted_results['assessment'] = 'mostly_complete'
-            formatted_results['assessment_text'] = 'Document appears mostly complete but may be missing key elements'
-        elif score >= total * 0.5:
-            formatted_results['assessment'] = 'incomplete'
-            formatted_results['assessment_text'] = 'Document may be incomplete or informal'
-        else:
-            formatted_results['assessment'] = 'inadequate'
-            formatted_results['assessment_text'] = 'Document appears incomplete or not a formal legal document'
-       
+
         return jsonify({
             'success': True,
             'verification': formatted_results
