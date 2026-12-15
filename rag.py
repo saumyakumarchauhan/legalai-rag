@@ -107,6 +107,10 @@ def call_aipipe(messages: list, max_tokens: int = 1000, temperature: float = 0.3
         except httpx.HTTPStatusError as e:
             code = e.response.status_code
             if code in (401, 403):
+                if "expired" in e.response.text.lower():
+                    raise RuntimeError(
+                        "The AIPipe token has expired (AIPipe tokens are valid for 7 days). "
+                        "Get a new one at https://aipipe.org/login and update AIPIPE_API_KEY.")
                 raise RuntimeError("AIPipe rejected the API key (HTTP %d). Check AIPIPE_API_KEY in .env." % code)
             raise RuntimeError(f"AIPipe HTTP error {code}: {e.response.text[:300]}")
         except httpx.TimeoutException as e:
