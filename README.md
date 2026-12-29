@@ -136,7 +136,9 @@ print(report["score_pct"], report["assessment_text"])
 
 ```
 app.py                    Flask server and API routes
-rag.py                    Extraction, OCR, chunking, embeddings, FAISS search, LLM prompts, brief and verify logic
+rag.py                    Extraction, OCR, embeddings, FAISS search, LLM prompts, brief and verify logic
+chunking.py               Splits documents into overlapping chunks
+tests/                    Unit tests (python -m unittest discover tests)
 index.html                Single-page frontend (no build step)
 build_embeddings.py       Build embeddings for the legal corpus
 build_faiss.py            Build the FAISS index from the embeddings
