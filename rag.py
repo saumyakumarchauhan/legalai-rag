@@ -9,6 +9,8 @@ import httpx
 from typing import List, Dict, Tuple
 from dotenv import load_dotenv
 
+from chunking import chunk_text
+
 # Load environment variables
 load_dotenv()
 AIPIPE_API_KEY = os.getenv("AIPIPE_API_KEY")
@@ -59,8 +61,6 @@ TOP_K_DOCUMENT = 2
 TOP_K_VERIFICATION = 3
 DOCUMENT_PATH = "licence.pdf"
 QUESTION_PATH = "question.txt"
-CHUNK_SIZE = 500
-CHUNK_OVERLAP = 100
 
 # ============================
 
@@ -377,30 +377,6 @@ def load_document_with_info(path):
 
     text = re.sub(r'\s+', ' ', text).strip()
     return text, {"method": method}
-
-# -----------------------------
-# Text Chunking Functions
-# -----------------------------
-def chunk_text(text: str, chunk_size=CHUNK_SIZE, overlap=CHUNK_OVERLAP) -> List[str]:
-    if not text.strip():
-        return [""]
-
-    sentences = re.split(r'(?<=[.!?])\s+', text)
-    chunks, current = [], []
-    total_len = 0
-
-    for sentence in sentences:
-        if total_len + len(sentence) > chunk_size and current:
-            chunks.append(" ".join(current).strip())
-            current = current[-overlap // 10:]
-            total_len = sum(len(s) for s in current)
-        current.append(sentence)
-        total_len += len(sentence)
-
-    if current:
-        chunks.append(" ".join(current).strip())
-
-    return chunks if chunks else [""]
 
 # ----------------------------- 
 # FAISS + Embedding Functions
