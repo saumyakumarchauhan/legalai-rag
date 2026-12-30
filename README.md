@@ -108,7 +108,6 @@ All endpoints accept and return JSON (upload uses `multipart/form-data`).
 | `POST` | `/api/verify` | `file_id` | Completeness verification |
 | `GET` | `/api/document/<file_id>` | | Uploaded document info |
 | `DELETE` | `/api/clear/<file_id>` | | Remove an uploaded document |
-| `GET` | `/api/documents` | | List uploaded documents |
 | `GET` | `/health` | | Health check |
 
 `history` is a list of `{"role": "user" | "assistant", "content": "..."}` messages; the last 8 are used.
@@ -151,7 +150,7 @@ Dockerfile                Container image (Hugging Face Spaces, port 7860)
 
 ## Privacy
 
-Uploaded files are stored temporarily in `uploads/` on the server. Document text, and for scanned files the page images, are sent to the configured LLM provider for analysis. Set `VISION_OCR=0` to keep scanned images local. Avoid uploading sensitive identity documents to a public deployment.
+An uploaded file is deleted as soon as its text has been read; the text stays in the server's memory until the document is cleared or the server restarts. Document text, and for scanned files the page images, are sent to the configured LLM provider for analysis. Set `VISION_OCR=0` to keep scanned images local. Avoid uploading sensitive identity documents to a public deployment.
 
 ## License
 

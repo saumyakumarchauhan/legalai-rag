@@ -3,9 +3,9 @@ from flask_cors import CORS
 import os
 import json
 import re
+import secrets
 import tempfile
 import time
-from werkzeug.utils import secure_filename
 import threading
 from datetime import datetime
 import logging
@@ -78,7 +78,8 @@ def source_payload(external_results, document_results, full_document_used):
     }
 
 # Initialize Flask app
-app = Flask(__name__, static_folder='.', static_url_path='')
+# No static folder: it would serve every file of the project, also .env and uploads/. index.html needs no other file.
+app = Flask(__name__, static_folder=None)
 CORS(app)
 
 # Configuration
@@ -171,14 +172,14 @@ def upload_document():
         if file_ext not in allowed_extensions:
             return jsonify({'error': f'File type {file_ext} not supported'}), 400
        
-        # Save uploaded file with timestamp
-        filename = secure_filename(file.filename)
-        timestamp = str(int(time.time()))
-        filename = f"{timestamp}_{filename}"
-        file_path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
+        # The id is the only key to the document, so it must not be guessable. The file is named after it:
+        # the original name can lose its extension when it is cleaned (e.g. a name in Hindi).
+        file_id = secrets.token_hex(16)
+        file_path = os.path.join(app.config['UPLOAD_FOLDER'], file_id + file_ext)
        
-        logger.info(f"📁 Saving file: {filename}")
+        logger.info(f"📁 Saving file: {file_id}{file_ext}")
         file.save(file_path)
+        file_size = os.path.getsize(file_path)
        
         # Process document using your RAG pipeline
         try:
@@ -198,11 +199,10 @@ def upload_document():
             if not hasattr(app, 'document_cache'):
                 app.document_cache = {}
                
-            app.document_cache[timestamp] = {
+            app.document_cache[file_id] = {
                 'text': document_text,
                 'chunks': chunks,
                 'filename': file.filename,
-                'file_path': file_path,
                 'upload_time': datetime.now().isoformat(),
                 'extraction_method': extraction.get('method', 'text'),
             }
@@ -210,9 +210,9 @@ def upload_document():
             # Create response
             response_data = {
                 'success': True,
-                'file_id': timestamp,
+                'file_id': file_id,
                 'filename': file.filename,
-                'file_size': os.path.getsize(file_path),
+                'file_size': file_size,
                 'character_count': len(document_text),
                 'chunk_count': len(chunks),
                 'processing_time': round(processing_time, 2)
@@ -228,11 +228,14 @@ def upload_document():
             return jsonify(response_data)
            
         except Exception as e:
-            # Clean up file on processing error
-            if os.path.exists(file_path):
-                os.remove(file_path)
             logger.error(f"❌ Document processing error: {e}")
             return jsonify({'error': f'Error processing document: {str(e)}'}), 500
+        finally:
+            # Only the text is needed from here on
+            try:
+                os.remove(file_path)
+            except OSError as e:                      # e.g. still open in an OCR library on Windows
+                logger.warning(f"⚠ Could not delete {file_path}: {e}")
            
     except Exception as e:
         logger.error(f"❌ Upload error: {e}")
@@ -493,18 +496,11 @@ def get_document_info(file_id):
 
 @app.route('/api/clear/<file_id>', methods=['DELETE'])
 def clear_document(file_id):
-    """Clear uploaded document from memory and disk."""
+    """Clear uploaded document from memory."""
     try:
         document_cache = getattr(app, 'document_cache', {})
        
         if file_id in document_cache:
-            doc_data = document_cache[file_id]
-           
-            # Remove file from disk
-            if 'file_path' in doc_data and os.path.exists(doc_data['file_path']):
-                os.remove(doc_data['file_path'])
-                logger.info(f"🗑 Deleted file: {doc_data['file_path']}")
-           
             # Remove from cache
             del document_cache[file_id]
            
@@ -513,32 +509,6 @@ def clear_document(file_id):
     except Exception as e:
         logger.error(f"❌ Clear error: {e}")
         return jsonify({'error': f'Failed to clear document: {str(e)}'}), 500
-
-@app.route('/api/documents', methods=['GET'])
-def list_documents():
-    """List all uploaded documents (for debugging)."""
-    try:
-        document_cache = getattr(app, 'document_cache', {})
-       
-        documents = []
-        for file_id, doc_data in document_cache.items():
-            documents.append({
-                'file_id': file_id,
-                'filename': doc_data['filename'],
-                'upload_time': doc_data['upload_time'],
-                'character_count': len(doc_data['text']),
-                'chunk_count': len(doc_data['chunks'])
-            })
-       
-        return jsonify({
-            'success': True,
-            'documents': documents,
-            'total_count': len(documents)
-        })
-       
-    except Exception as e:
-        logger.error(f"❌ List documents error: {e}")
-        return jsonify({'error': f'Failed to list documents: {str(e)}'}), 500
 
 # Error handlers
 @app.errorhandler(413)
@@ -602,7 +572,7 @@ if __name__ == '__main__':
         app.run(
             host='0.0.0.0',
             port=7860,
-            debug=True,
+            debug=os.getenv('FLASK_DEBUG') == '1',     # never on a public server: it can run code
             threaded=True,
             use_reloader=False
         )
